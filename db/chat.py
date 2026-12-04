@@ -1,20 +1,31 @@
 # db/chat.py
 import uuid
+from typing import Optional
+
 import asyncpg
 
-async def create_session(pool: asyncpg.Pool, history_name: str) -> str:
+
+async def create_session(pool: asyncpg.Pool, history_name: str, document_id: str) -> str:
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            INSERT INTO chat_sessions (history_name)
-            VALUES ($1)
+            INSERT INTO chat_sessions (history_name, document_id)
+            VALUES ($1, $2)
             RETURNING session_id
             """,
             history_name,
+            document_id,
         )
-    result = str(row["session_id"])
-    print(f"create_session returning: {result}")  # ← add this
-    return result
+    return str(row["session_id"])
+
+
+async def get_session_document(pool: asyncpg.Pool, session_id: str) -> Optional[str]:
+    """Return the document_id a session belongs to, or None if the session doesn't exist."""
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT document_id FROM chat_sessions WHERE session_id = $1",
+            uuid.UUID(session_id),
+        )
 
 
 async def store_chat_history(
@@ -23,13 +34,6 @@ async def store_chat_history(
     question: str,
     answer: str,
 ) -> str:
-    print(f"store_chat_history received session_id: '{session_id}'")  # ← add this
-    try:
-        parsed = uuid.UUID(session_id)
-    except ValueError as e:
-        print(f"❌ Invalid UUID: {session_id}")
-        raise
-
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
@@ -37,7 +41,7 @@ async def store_chat_history(
             VALUES ($1, $2, $3)
             RETURNING message_id
             """,
-            parsed,
+            uuid.UUID(session_id),
             question,
             answer,
         )
@@ -49,19 +53,16 @@ async def get_chat_history(
     session_id: str,
     limit: int = 50,
 ) -> list[dict]:
-    try:
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT message_id, question, answer, timestamp
-                FROM   chat_messages
-                WHERE  session_id = $1
-                ORDER  BY timestamp ASC
-                LIMIT  $2
-                """,
-                uuid.UUID(session_id),
-                limit,
-            )
-        return [dict(r) for r in rows]
-    except Exception:
-        return []
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT message_id, question, answer, timestamp
+            FROM   chat_messages
+            WHERE  session_id = $1
+            ORDER  BY timestamp ASC
+            LIMIT  $2
+            """,
+            uuid.UUID(session_id),
+            limit,
+        )
+    return [dict(r) for r in rows]

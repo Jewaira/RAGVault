@@ -6,8 +6,12 @@ CREATE_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS chat_sessions (
     session_id   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
     history_name TEXT        NOT NULL,
+    document_id  TEXT,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Older databases: add the column if it's missing
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS document_id TEXT;
 
 CREATE TABLE IF NOT EXISTS chat_messages (
     message_id  UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
