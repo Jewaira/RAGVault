@@ -1,60 +1,65 @@
 # routes/chat.py
+import uuid
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from rag import query_rag
-from db.chat import create_session, store_chat_history, get_chat_history
+from db.chat import create_session, get_chat_history, get_session_document, store_chat_history
+from rag import answer_question
 
 router = APIRouter()
 
 
 class ChatRequest(BaseModel):
     question: str
-    session_id: str           # ← required, copy from /upload_pdf response
-    new_session: bool = False  # ← True = start fresh session
+    session_id: str            # from the /upload_pdf response
+    new_session: bool = False  # True = start a fresh conversation on the same document
+
+
+def _check_uuid(value: str) -> str:
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="session_id must be a valid UUID")
 
 
 @router.post("/chat")
 async def api_chat(request: Request, body: ChatRequest):
     pool = request.app.state.pool
+    session_id = _check_uuid(body.session_id)
 
-    # 1. check PDF uploaded
-    if request.app.state.qa_chain is None:
+    # Each session belongs to one uploaded document
+    document_id = await get_session_document(pool, session_id)
+    if document_id is None:
         raise HTTPException(
-            status_code=400,
-            detail="No PDF uploaded yet. Please upload via POST /upload_pdf first."
+            status_code=404,
+            detail="Session not found. Upload a PDF via POST /upload_pdf to start one.",
         )
 
-    # 2. handle session
     if body.new_session:
-        session_id = await create_session(pool, history_name=body.question[:50])
-        print(f"New session created: {session_id}")
-    else:
-        session_id = body.session_id
-        print(f" Using session: {session_id}")
+        session_id = await create_session(
+            pool, history_name=body.question[:50], document_id=document_id
+        )
 
-    # 3. get answer from RAG
-    answer = await query_rag(body.question, request.app.state.qa_chain)
+    result = await answer_question(body.question, document_id)
 
-    # 4. store in PostgreSQL
     message_id = await store_chat_history(
-        pool,
-        session_id=session_id,
-        question=body.question,
-        answer=answer,
+        pool, session_id=session_id, question=body.question, answer=result["answer"]
     )
 
     return {
         "session_id": session_id,
         "message_id": message_id,
         "question": body.question,
-        "answer": answer,
+        "answer": result["answer"],
+        "sources": result["sources"],
     }
 
 
 @router.get("/get_session")
 async def api_get_session(request: Request, session_id: str = Query(...)):
     """Retrieve full chat history for a session."""
+    session_id = _check_uuid(session_id)
     history = await get_chat_history(request.app.state.pool, session_id)
     if not history:
         raise HTTPException(status_code=404, detail="No session found")
