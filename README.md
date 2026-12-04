@@ -1,330 +1,113 @@
 # RAGVault
 
-A production-ready Retrieval Augmented Generation (RAG) application that lets you chat with your PDF documents, powered by AWS Bedrock (Claude), ChromaDB, and PostgreSQL for persistent session-based chat history.
+[![CI](https://github.com/Jewaira/RAGVault/actions/workflows/ci.yml/badge.svg)](https://github.com/Jewaira/RAGVault/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11-blue)
+![LLM](https://img.shields.io/badge/LLM-AWS%20Bedrock-orange)
+
+**Upload a PDF, ask questions about it, and get answers that cite the page they came from, with every conversation saved in PostgreSQL.**
+
+<!-- DEMO: record an upload and two questions, save as docs/demo.gif -->
+![Demo](docs/demo.gif)
 
 ---
 
-## Features
+## How it works
 
-- **PDF Upload** — Upload any PDF dynamically via API
-- **RAG Pipeline** — Retrieves relevant context before answering
-- **AWS Bedrock (Claude)** — State-of-the-art LLM for accurate answers
-- **PostgreSQL** — Persistent storage for chat sessions and history
-- **Session-based Chat** — Continue conversations across requests
-- **FastAPI** — High-performance async REST API
-- **ChromaDB** — Vector store for semantic document search
+```mermaid
+flowchart LR
+    U[POST /upload_pdf] --> V{Valid PDF?}
+    V -->|no| E[400 error]
+    V -->|yes| S[Save as document_id.pdf]
+    S --> X[Split into chunks<br/>tag document_id + page]
+    X --> EM[Titan embeddings]
+    EM --> C[(Chroma)]
+    S --> P[(PostgreSQL<br/>session → document)]
 
----
-
-## Project Structure
-
-```
-RAGVault/
-├── main.py              ← entry point, only starts the server
-├── app.py               ← app creation, lifespan, router registration
-├── rag.py               ← RAG pipeline, PDF loading, LLM chain
-├── .env                 ← credentials (never commit)
-├── .gitignore
-├── requirements.txt
-├── uploaded_pdfs/       ← uploaded PDFs stored here (auto-created)
-├── chroma_db/           ← ChromaDB vector store (auto-created)
-├── routes/
-│   ├── __init__.py      ← empty, marks routes/ as a package
-│   ├── chat.py          ← /chat and /get_session endpoints
-│   └── pdf.py           ← /upload_pdf endpoint
-└── db/
-    ├── __init__.py      ← empty, marks db/ as a package
-    ├── config.py        ← reads DB credentials from .env
-    ├── init.py          ← creates database and tables on startup
-    └── chat.py          ← session and message DB operations
+    Q[POST /chat] --> L[Look up the session's document]
+    P --> L
+    L --> R[Search only that document's chunks]
+    C --> R
+    R --> A[Claude on Bedrock<br/>answers with citations]
+    A --> H[(Save Q&A to PostgreSQL)]
+    A --> O[Answer + sources]
 ```
 
----
+- **Each upload is its own document.** Chunks carry a `document_id`, and each chat session is tied to one document, so two users (or two PDFs) never see each other's content.
+- **Answers cite their sources.** Retrieved chunks are numbered, the model cites them as `[1]`, `[2]`, and the API returns the file name and page for each.
+- **It says when it doesn't know.** If the document doesn't contain the answer, it says so instead of guessing.
+- **Uploads are checked.** Only real PDFs (checked by content, not just the name) under 20 MB are accepted, and files are saved under a generated name, never the user's.
 
-## Database Schema
+## Run it in 3 commands
+
+Requires Docker and AWS credentials with access to Amazon Bedrock.
+
+```bash
+git clone https://github.com/Jewaira/RAGVault.git && cd RAGVault
+cp .env.sample .env        # add your AWS keys
+docker compose up --build  # API on http://localhost:8000/docs
+```
+
+Without Docker: start PostgreSQL, fill in `.env`, then `pip install -r requirements.txt` and `python main.py`.
+
+## API
+
+| Method | Endpoint | What it does |
+| --- | --- | --- |
+| POST | `/upload_pdf` | Upload a PDF; returns `document_id` and a `session_id` |
+| POST | `/chat` | `{"question", "session_id", "new_session"}` → answer + sources |
+| GET | `/get_session?session_id=` | Full chat history for a session |
+| GET | `/health` | Health check |
+
+Example:
+
+```bash
+curl -F "file=@report.pdf" localhost:8000/upload_pdf
+# {"document_id": "…", "session_id": "3f2a…", "chunks": 42, "status": "ready"}
+
+curl -X POST localhost:8000/chat -H "Content-Type: application/json" \
+  -d '{"question": "What are the main findings?", "session_id": "3f2a…"}'
+# {"answer": "The report finds … [1][3]", "sources": [{"ref": 1, "filename": "report.pdf", "page": 4, …}]}
+```
+
+## Database schema
 
 ```
 chat_sessions                        chat_messages
 ─────────────────────────────        ──────────────────────────────────
 session_id  (PK) UUID    ◄────────── session_id  (FK) UUID
 history_name     TEXT                message_id  (PK) UUID
-created_at       TIMESTAMPTZ         question         TEXT
-                                     answer           TEXT
+document_id      TEXT                question         TEXT
+created_at       TIMESTAMPTZ         answer           TEXT
                                      timestamp        TIMESTAMPTZ
 ```
 
-- One session → many messages (linked by `session_id`)
-- `ON DELETE CASCADE` — deleting a session auto-deletes all its messages
-
----
-
-## Application Flow
-
-```
-python main.py
-      ↓
-uvicorn.run("app:app")           looks for app object in app.py
-      ↓
-app.py → lifespan() starts
-      ↓
-create_database_if_not_exists()  creates 'chatdb' if missing
-      ↓
-get_pool()                       opens connection pool to PostgreSQL
-      ↓
-init_db()                        creates chat_sessions + chat_messages tables
-      ↓
-app.include_router()             registers routes from routes/
-      ↓
-App ready at http://127.0.0.1:8000
-      ↓
-POST /upload_pdf                 upload your PDF → RAG pipeline initialized
-      ↓
-POST /chat                       ask questions → answers stored in PostgreSQL
-      ↓
-GET  /get_session                retrieve full chat history
-```
-
----
-
-## Setup & Installation
-
-### 1. Clone the repository
+## Tests
 
 ```bash
-git clone https://github.com/yourusername/RAGVault.git
-cd RAGVault
+pip install -r requirements.txt pytest httpx
+pytest -q
 ```
 
-### 2. Create a virtual environment
+The tests cover upload validation, safe file names, keeping documents separate (including a real Chroma store), citations in the prompt, and session handling. They don't call AWS, so they run in CI without credentials.
 
-```bash
-python -m venv venv
-
-# Windows
-venv\Scripts\activate
-
-# Mac/Linux
-source venv/bin/activate
-```
-
-### 3. Install dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Install and start PostgreSQL
-
-- Download from: https://www.postgresql.org/download/windows/
-- Recommended version: 16.x
-- During installation, set a password for the `postgres` user
-
-### 5. Create the `.env` file
-
-```ini
-DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=chatdb
-DB_USER=postgres
-DB_PASSWORD=your_postgres_password
-```
-
-### 6. Configure AWS Bedrock
-
-```bash
-aws configure
-```
-
-Or set directly in `.env`:
-
-```ini
-AWS_ACCESS_KEY_ID=your_access_key
-AWS_SECRET_ACCESS_KEY=your_secret_key
-AWS_DEFAULT_REGION=deafut-region
-```
-
-### 7. Run the application
-
-```bash
-python main.py
-```
-
-You should see:
+## Project layout
 
 ```
-Database 'chatdb' already exists.
-Database tables initialized.
-DB pool ready
-No PDF loaded yet — upload via POST /upload_pdf
-INFO: Uvicorn running on http://127.0.0.1:8000
+app.py          FastAPI app and startup
+rag.py          indexing, retrieval and answering
+routes/pdf.py   POST /upload_pdf
+routes/chat.py  POST /chat, GET /get_session
+db/             PostgreSQL connection, schema and queries
+tests/          unit and integration tests
 ```
 
----
+## Tech stack
 
-## `.gitignore`
+FastAPI · LangChain · AWS Bedrock (Claude Haiku, Titan embeddings) · Chroma · PostgreSQL (asyncpg) · Docker Compose · pytest · GitHub Actions
 
-Make sure your `.gitignore` includes at minimum:
+## Roadmap
 
-```
-.env
-venv/
-__pycache__/
-uploaded_pdfs/
-chroma_db/
-```
-
----
-
-## API Endpoints
-
-### `POST /upload_pdf`
-
-Upload a PDF file and initialize the RAG pipeline.
-
-> ⚠️ **Must be called before `/chat`.** The chat endpoint will fail if no PDF has been uploaded yet.
-
-**Request:**
-```
-Content-Type: multipart/form-data
-file: your_document.pdf
-```
-
-**Response:**
-```json
-{
-    "message": "'your_document.pdf' uploaded and processed successfully",
-    "filename": "your_document.pdf",
-    "status": "ready"
-}
-```
-
----
-
-### `POST /chat`
-
-Send a question and get an answer from your uploaded PDF.
-
-**Request Body:**
-```json
-{
-    "question": "What is system design?",
-    "session_id": null
-}
-```
-
-- `question` — required
-- `session_id` — optional. If `null`, a new session is auto-created
-
-**Response:**
-```json
-{
-    "session_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "message_id": "1111-2222-3333-4444-555566667777",
-    "question": "What is system design?",
-    "answer": "System design is the process of..."
-}
-```
-
-> ⚠️ **Save the returned `session_id`** to continue this conversation in future requests.
-
----
-
-### `GET /get_session`
-
-Retrieve the full chat history for a session.
-
-**Request:**
-```
-GET /get_session?session_id=a1b2c3d4-e5f6-7890-abcd-ef1234567890
-```
-
-**Response:**
-```json
-{
-    "session_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "history": [
-        {
-            "message_id": "1111-2222-...",
-            "question": "What is system design?",
-            "answer": "System design is...",
-            "timestamp": "2024-01-01T10:00:00Z"
-        }
-    ]
-}
-```
-
-> **Note:** Returns an empty `history: []` if the `session_id` is invalid or not found.
-
----
-
-## Usage Example
-
-### Step 1 — Upload your PDF first
-
-```bash
-curl -X POST http://127.0.0.1:8000/upload_pdf \
-  -F "file=@your_document.pdf"
-```
-
-### Step 2 — Start a new conversation
-
-```bash
-curl -X POST http://127.0.0.1:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{"question": "What is system design?"}'
-```
-
-### Step 3 — Continue existing conversation
-
-```bash
-curl -X POST http://127.0.0.1:8000/chat \
-  -H "Content-Type: application/json" \
-  -d '{"question": "Can you explain more?", "session_id": "your-session-id-here"}'
-```
-
-### Step 4 — Get full chat history
-
-```bash
-curl http://127.0.0.1:8000/get_session?session_id=your-session-id-here
-```
-
----
-
-## Requirements
-
-```
-fastapi
-uvicorn
-asyncpg
-python-dotenv
-langchain
-langchain-community
-langchain-aws
-langchain-core
-langchain-text-splitters
-chromadb
-boto3
-pypdf
-pydantic
-```
-
-Install all:
-
-```bash
-pip install -r requirements.txt
-```
-
----
-
-## Tech Stack
-
-| Component     | Technology                              |
-|---------------|-----------------------------------------|
-| API Framework | FastAPI                                 |
-| LLM           | AWS Bedrock (claude-haiku-4-5-20251001) |
-| Embeddings    | Amazon Titan Embed Text v2              |
-| Vector Store  | ChromaDB                                |
-| Database      | PostgreSQL                              |
-| DB Driver     | asyncpg                                 |
-| RAG Framework | LangChain                               |
-| Server        | Uvicorn                                 |
+- [ ] Hybrid search (BM25 + vectors) and a reranker
+- [ ] Evaluation harness with RAGAS scores in CI
+- [ ] Several PDFs per session
+- [ ] Arabic and Hindi documents

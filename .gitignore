@@ -1,17 +1,18 @@
-# Logs
-*.log
-
-# Node modules
-node_modules/
-
-# Build files
-dist/
-build/
-
-# Environment variables
-.env
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
 venv/
+.venv/
 
-# OS files
+# Local data (created at runtime)
+chroma_db/
+uploaded_pdfs/
+
+# Secrets
+.env
+
+# Logs and OS files
+*.log
 .DS_Store
 Thumbs.db
